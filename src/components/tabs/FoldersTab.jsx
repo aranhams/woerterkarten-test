@@ -1,12 +1,12 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { LIMIT, FOLDER_ICONS, WORD_PAGE_SERVER } from "../../lib/constants";
 import { clip, validImageUrl, cldImg } from "../../lib/format";
 import { withTrans } from "../../lib/word";
-import { loadVisibleFolders, loadUserFolders } from "../../data/loaders";
+import { loadVisibleFolders, loadUserFolders, loadDeletedUserFolders } from "../../data/loaders";
 import { isParentFolder } from "../../lib/folders";
 import { newPageState, loadNextPage, countWords, ensureWindow, windowRows, canGoNext, pageCount } from "../../data/pagination";
 import { dbSet, dbDelete } from "../../data/db";
-import { cachePush, cacheRemove } from "../../data/cache";
+import { cachePush, cacheRemove, cacheUpdate } from "../../data/cache";
 import { WordCardModal } from "../WordCardModal";
 
 const FOLDERS_PER_PAGE = 7;
@@ -23,6 +23,12 @@ export function FoldersTab({ session }) {
   const [loading, setLoading] = useState(true);
   const [preview, setPreview] = useState(null);
   const [trans, setTrans] = useState({});
+  const [undo, setUndo] = useState(null);
+  const [showTrash, setShowTrash] = useState(false);
+  const [trash, setTrash] = useState(null);
+  const undoTimer = useRef(null);
+
+  useEffect(() => () => { if (undoTimer.current) clearTimeout(undoTimer.current); }, []);
 
   useEffect(() => {
     (async () => {
@@ -68,12 +74,78 @@ export function FoldersTab({ session }) {
     try { await dbSet(`users/${session.uid}/folders/${id}`, f); cachePush(`users/${session.uid}/folders`, { ...f, id }); setFolders((prev) => [...prev, { ...f, id }]); setName(""); setIcon("📁"); }
     catch { alert("Speichern fehlgeschlagen."); }
   }
+  const foldersCol = `users/${session.uid}/folders`;
+
+  function showUndo(folder, mode) {
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    setUndo({ folder, mode });
+    undoTimer.current = setTimeout(() => setUndo(null), 8000);
+  }
+
   async function deleteFolder(fid) {
+    const folder = folders.find((f) => f.id === fid);
+    if (!folder) return;
+    const mode = session.isTeacher ? "soft" : "hard";
     try {
-      await dbDelete(`users/${session.uid}/folders/${fid}`);
-      cacheRemove(`users/${session.uid}/folders`, fid);
+      if (mode === "soft") {
+        const patch = { deletedAt: Date.now(), deletedBy: session.uid };
+        await dbSet(`${foldersCol}/${fid}`, patch);
+        cacheUpdate(foldersCol, fid, patch);
+        const trashed = { ...folder, ...patch };
+        setTrash((prev) => (prev ? [...prev.filter((f) => f.id !== fid), trashed] : prev));
+      } else {
+        await dbDelete(`${foldersCol}/${fid}`);
+        cacheRemove(foldersCol, fid);
+      }
       setFolders((prev) => prev.filter((f) => f.id !== fid));
       if (selected === fid) { setSelected(null); setPage(null); }
+      showUndo(folder, mode);
+    } catch { alert("Löschen fehlgeschlagen."); }
+  }
+
+  async function restoreFolder(folder, mode) {
+    const { id } = folder;
+    try {
+      if (mode === "soft") {
+        const patch = { deletedAt: null, deletedBy: null };
+        await dbSet(`${foldersCol}/${id}`, patch);
+        cacheUpdate(foldersCol, id, patch);
+        setTrash((prev) => (prev ? prev.filter((f) => f.id !== id) : prev));
+      } else {
+        const data = { ...folder };
+        delete data.id;
+        await dbSet(`${foldersCol}/${id}`, data);
+        cachePush(foldersCol, folder);
+      }
+      const clean = { ...folder, deletedAt: null, deletedBy: null };
+      setFolders((prev) => (prev.some((f) => f.id === id) ? prev : [...prev, clean]));
+    } catch { alert("Wiederherstellen fehlgeschlagen."); }
+  }
+
+  function undoDelete() {
+    if (!undo) return;
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    const u = undo;
+    setUndo(null);
+    restoreFolder(u.folder, u.mode);
+  }
+
+  async function toggleTrash() {
+    const next = !showTrash;
+    setShowTrash(next);
+    if (next && trash === null) {
+      const d = await loadDeletedUserFolders(session.uid);
+      setTrash(d);
+    }
+  }
+
+  async function purgeFolder(folder) {
+    if (!window.confirm(`„${folder.name}" endgültig löschen? Das kann nicht rückgängig gemacht werden.`)) return;
+    try {
+      await dbDelete(`${foldersCol}/${folder.id}`);
+      cacheRemove(foldersCol, folder.id);
+      setTrash((prev) => (prev ? prev.filter((f) => f.id !== folder.id) : prev));
+      if (undo && undo.folder.id === folder.id) setUndo(null);
     } catch { alert("Löschen fehlgeschlagen."); }
   }
   const fq = folderSearch.trim().toLowerCase();
@@ -115,6 +187,38 @@ export function FoldersTab({ session }) {
         <button className="btn-sm" onClick={() => setFolderPage((p) => Math.max(0, p - 1))} disabled={fPage <= 0} aria-label="Vorherige Ordner">‹</button>
         <span style={{ fontSize: 12, color: "var(--ink-soft)" }}>Seite {fPage + 1} / {folderPages}</span>
         <button className="btn-sm" onClick={() => setFolderPage((p) => Math.min(folderPages - 1, p + 1))} disabled={fPage >= folderPages - 1} aria-label="Weitere Ordner">›</button>
+      </div>
+    )}
+    {session.isTeacher && (
+      <div style={{ marginTop: 18 }}>
+        <button className="btn-sm" onClick={toggleTrash} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          🗑 Papierkorb {trash && trash.length > 0 ? `(${trash.length})` : ""} {showTrash ? "▲" : "▼"}
+        </button>
+        {showTrash && (
+          <div style={{ marginTop: 10 }}>
+            {trash === null ? (
+              <div className="loading" style={{ padding: 16 }}><div className="spinner" /></div>
+            ) : trash.length === 0 ? (
+              <div className="transfer-empty">Der Papierkorb ist leer.</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {trash.map((f) => (
+                  <div key={f.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", background: "var(--ivory)", border: "1.5px solid var(--ivory-dark)", borderRadius: 8 }}>
+                    <span style={{ fontSize: 20 }}>{f.icon}</span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</div>
+                      <div style={{ fontSize: 11, color: "var(--ink-soft)" }}>
+                        gelöscht {f.deletedAt ? new Date(f.deletedAt).toLocaleDateString("de-DE") : ""}
+                      </div>
+                    </div>
+                    <button className="btn-sm" onClick={() => restoreFolder(f, "soft")}>Wiederherstellen</button>
+                    <button className="btn-sm danger" onClick={() => purgeFolder(f)}>Endgültig</button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     )}
     {selected && (() => {
@@ -163,5 +267,20 @@ export function FoldersTab({ session }) {
           onClose={() => setPreview(null)} />
       );
     })()}
+    {undo && (
+      <div style={{
+        position: "fixed", left: "50%", bottom: 24, transform: "translateX(-50%)", zIndex: 1000,
+        display: "flex", alignItems: "center", gap: 14, padding: "11px 16px", maxWidth: "calc(100vw - 32px)",
+        background: "var(--ink)", color: "white", borderRadius: 10, boxShadow: "0 6px 24px rgba(0,0,0,.25)", fontSize: 14,
+      }}>
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          „{undo.folder.name}" gelöscht
+        </span>
+        <button onClick={undoDelete} style={{
+          background: "none", border: "none", color: "var(--sage-pale)", fontWeight: 700,
+          fontSize: 14, fontFamily: "inherit", cursor: "pointer", flex: "none",
+        }}>Rückgängig</button>
+      </div>
+    )}
   </>);
 }

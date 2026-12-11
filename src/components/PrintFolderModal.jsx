@@ -10,6 +10,7 @@ export function PrintFolderModal({ folder, folders, onClose }) {
   const [selected, setSelected] = useState(() => new Set());
   const [withImage, setWithImage] = useState(true);
   const [withExample, setWithExample] = useState(true);
+  const [flip, setFlip] = useState("long");
   const [blocked, setBlocked] = useState(false);
 
   const folderIds = useMemo(
@@ -56,6 +57,7 @@ export function PrintFolderModal({ folder, folders, onClose }) {
       langs: [...selected],
       words: words || [],
       fields: { image: withImage, example: withExample, translation: selected.size > 0 },
+      flip,
     });
     if (!ok) { setBlocked(true); return; }
     onClose();
@@ -90,7 +92,7 @@ export function PrintFolderModal({ folder, folders, onClose }) {
           </p>
         ) : (<>
           <p style={{ fontSize: 13, color: "var(--ink-soft)", margin: "12px 0 14px" }}>
-            {count} {count === 1 ? "Wort" : "Wörter"}. Wähle die Sprachen — pro Sprache entsteht ein eigener Abschnitt mit Deutsch und der Übersetzung.
+            {count} {count === 1 ? "Wort" : "Wörter"}. Beidseitig (Duplex) drucken: Vorderseite mit Bild &amp; Deutsch, Rückseite mit der Übersetzung — nach dem Schneiden hat jede Karte beide Seiten auf einem Blatt. Pro Sprache entsteht ein eigener Satz.
           </p>
 
           <div className="sec-label">Sprachen</div>
@@ -128,6 +130,34 @@ export function PrintFolderModal({ folder, folders, onClose }) {
               <input type="checkbox" checked={withExample} onChange={(e) => setWithExample(e.target.checked)} /> Beispielsätze
             </label>
           </div>
+
+          {selected.size > 0 && (<>
+            <div className="sec-label">Duplex — Wenden an der</div>
+            <div style={{ display: "flex", gap: 7, marginBottom: 6 }}>
+              {[
+                { v: "long", label: "langen Kante", hint: "Standard" },
+                { v: "short", label: "kurzen Kante", hint: "falls Rückseite kopfsteht" },
+              ].map((o) => {
+                const on = flip === o.v;
+                return (
+                  <button key={o.v} type="button" onClick={() => setFlip(o.v)}
+                    style={{
+                      flex: 1, padding: "7px 10px", borderRadius: 10, fontSize: 13, fontFamily: "inherit",
+                      cursor: "pointer", textAlign: "left", lineHeight: 1.3,
+                      border: `1.5px solid ${on ? "var(--sage)" : "var(--ivory-dark)"}`,
+                      background: on ? "var(--sage-pale)" : "var(--ivory)",
+                      color: on ? "var(--sage)" : "var(--ink-soft)", fontWeight: on ? 600 : 400,
+                    }}>
+                    {on ? "✓ " : ""}{o.label}
+                    <span style={{ display: "block", opacity: 0.7, fontSize: 11, fontWeight: 400 }}>{o.hint}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <p style={{ fontSize: 12, color: "var(--ink-soft)", margin: "0 0 18px" }}>
+              Im Druckdialog „Beidseitig / Doppelseitig“ mit dieser Wendeoption wählen.
+            </p>
+          </>)}
 
           {blocked && (
             <p className="err" style={{ marginBottom: 12 }}>

@@ -8,7 +8,7 @@ import { classSync, requestPronunciation, resyncPronunciation, purgeCollocationS
 import { pronState } from "../../lib/pron";
 import { resolveArticleAnswer, isArticleWord } from "../../lib/article";
 import { folderFilterOptions, isParentFolder, resolveFolderScope } from "../../lib/folders";
-import { loadGlobalFolders } from "../../data/loaders";
+import { loadGlobalFolders, loadDeletedGlobalFolders } from "../../data/loaders";
 import { loadCollocationSet } from "../../data/collocations";
 import { newPageState, loadNextPage, countWords, ensureWindow, windowRows, canGoNext, pageCount } from "../../data/pagination";
 import { dbSet, dbDelete } from "../../data/db";
@@ -92,6 +92,10 @@ export function ManageTab({ session }) {
   const [folderName, setFolderName] = useState(""); const [folderIcon, setFolderIcon] = useState("📁");
   const [folderIsParent, setFolderIsParent] = useState(false);
   const [printFolder, setPrintFolder] = useState(null);
+  const [folderUndo, setFolderUndo] = useState(null);
+  const [folderTrash, setFolderTrash] = useState(null);
+  const [showFolderTrash, setShowFolderTrash] = useState(false);
+  const folderUndoTimer = useRef(null);
   const [wordsFolder, setWordsFolder] = useState(null);
   const [quickFolder, setQuickFolder] = useState(null);
   const [page, setPage] = useState(null); const [folders, setFolders] = useState([]);
@@ -268,6 +272,7 @@ export function ManageTab({ session }) {
   }
 
   function flash(m) { setMsg(m); setTimeout(() => setMsg(""), 2500); }
+  useEffect(() => () => { if (folderUndoTimer.current) clearTimeout(folderUndoTimer.current); }, []);
   function flashRow(id, text) { setRowMsg({ id, text }); setTimeout(() => setRowMsg((r) => (r && r.id === id && r.text === text ? null : r)), 2500); }
 
   function folderMembersFor(fid) {
@@ -634,8 +639,16 @@ export function ManageTab({ session }) {
       await purgeCollocationSets(id).catch((e) => { console.warn("[colloc] purge-sets failed", id, e?.message || e); });
     } catch { flash("⚠ Keine Berechtigung."); }
   }
+  function showFolderUndo(folder) {
+    if (folderUndoTimer.current) clearTimeout(folderUndoTimer.current);
+    setFolderUndo(folder);
+    folderUndoTimer.current = setTimeout(() => setFolderUndo(null), 8000);
+  }
+
   async function deleteFolder(id) {
-    const parent = isParentFolder(folders.find((f) => f.id === id));
+    const folder = folders.find((f) => f.id === id);
+    if (!folder) return;
+    const parent = isParentFolder(folder);
     try {
       if (parent) {
         const kids = folders.filter((f) => f.parentId === id);
@@ -646,12 +659,51 @@ export function ManageTab({ session }) {
           for (const k of kids) cacheUpdate("global_folders", k.id, { parentId: null, parentName: null, parentIcon: null });
         }
       }
-      await dbDelete(`global_folders/${id}`);
-      cacheRemove("global_folders", id);
+      const patch = { deletedAt: Date.now(), deletedBy: session.uid };
+      await dbSet(`global_folders/${id}`, patch);
+      cacheUpdate("global_folders", id, patch);
       setFolders((prev) => prev
         .map((f) => (f.parentId === id ? { ...f, parentId: null, parentName: null, parentIcon: null } : f))
         .filter((f) => f.id !== id));
+      setFolderTrash((prev) => (prev ? [...prev.filter((f) => f.id !== id), { ...folder, ...patch }] : prev));
       if (!parent) classSync("cleanup", { folderId: id }).catch(() => {});
+      showFolderUndo(folder);
+    } catch { flash("⚠ Keine Berechtigung."); }
+  }
+
+  async function restoreFolder(folder) {
+    const { id } = folder;
+    try {
+      const patch = { deletedAt: null, deletedBy: null };
+      await dbSet(`global_folders/${id}`, patch);
+      cacheUpdate("global_folders", id, patch);
+      setFolderTrash((prev) => (prev ? prev.filter((f) => f.id !== id) : prev));
+      setFolders((prev) => (prev.some((f) => f.id === id) ? prev : [...prev, { ...folder, ...patch }]));
+      flash("✓ Ordner wiederhergestellt");
+    } catch { flash("⚠ Wiederherstellen fehlgeschlagen."); }
+  }
+
+  function undoFolderDelete() {
+    if (!folderUndo) return;
+    if (folderUndoTimer.current) clearTimeout(folderUndoTimer.current);
+    const f = folderUndo;
+    setFolderUndo(null);
+    restoreFolder(f);
+  }
+
+  async function toggleFolderTrash() {
+    const next = !showFolderTrash;
+    setShowFolderTrash(next);
+    if (next && folderTrash === null) setFolderTrash(await loadDeletedGlobalFolders());
+  }
+
+  async function purgeFolder(folder) {
+    if (!confirm(`„${folder.name}" endgültig löschen? Das kann nicht rückgängig gemacht werden.`)) return;
+    try {
+      await dbDelete(`global_folders/${folder.id}`);
+      cacheRemove("global_folders", folder.id);
+      setFolderTrash((prev) => (prev ? prev.filter((f) => f.id !== folder.id) : prev));
+      if (folderUndo && folderUndo.id === folder.id) setFolderUndo(null);
     } catch { flash("⚠ Keine Berechtigung."); }
   }
 
@@ -795,6 +847,39 @@ export function ManageTab({ session }) {
           );
         })}
       </div>}
+      <div style={{ marginTop: 16, borderTop: "1px solid var(--ivory-dark)", paddingTop: 12 }}>
+        <button className="btn-sm" onClick={toggleFolderTrash} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          🗑 Papierkorb {folderTrash && folderTrash.length > 0 ? `(${folderTrash.length})` : ""} {showFolderTrash ? "▲" : "▼"}
+        </button>
+        {showFolderTrash && (
+          <div style={{ marginTop: 10 }}>
+            {folderTrash === null ? (
+              <div className="loading" style={{ padding: 16 }}><div className="spinner" /></div>
+            ) : folderTrash.length === 0 ? (
+              <div className="transfer-empty">Der Papierkorb ist leer.</div>
+            ) : (<>
+              <p className="folder-create-hint" style={{ marginBottom: 8 }}>
+                Wiederhergestellte Ordner und ihre Wörter sind wieder da, aber nicht mehr einer Klasse zugewiesen — weise sie bei Bedarf erneut zu.
+              </p>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {folderTrash.map((f) => (
+                  <div key={f.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", background: "var(--ivory)", border: "1.5px solid var(--ivory-dark)", borderRadius: 8 }}>
+                    <span style={{ fontSize: 20 }}>{f.icon}</span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</div>
+                      <div style={{ fontSize: 11, color: "var(--ink-soft)" }}>
+                        gelöscht {f.deletedAt ? new Date(f.deletedAt).toLocaleDateString("de-DE") : ""}
+                      </div>
+                    </div>
+                    <button className="btn-sm" onClick={() => restoreFolder(f)}>Wiederherstellen</button>
+                    <button className="btn-sm danger" onClick={() => purgeFolder(f)}>Endgültig</button>
+                  </div>
+                ))}
+              </div>
+            </>)}
+          </div>
+        )}
+      </div>
     </div>)}
 
     {printFolder && <PrintFolderModal folder={printFolder} folders={folders} onClose={() => setPrintFolder(null)} />}
@@ -1159,5 +1244,21 @@ export function ManageTab({ session }) {
     )}
 
     {manageSection === "collocations" && <CollocationsTeacherTab session={session} />}
+
+    {folderUndo && (
+      <div style={{
+        position: "fixed", left: "50%", bottom: 24, transform: "translateX(-50%)", zIndex: 1000,
+        display: "flex", alignItems: "center", gap: 14, padding: "11px 16px", maxWidth: "calc(100vw - 32px)",
+        background: "var(--ink)", color: "white", borderRadius: 10, boxShadow: "0 6px 24px rgba(0,0,0,.25)", fontSize: 14,
+      }}>
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          „{folderUndo.name}" gelöscht
+        </span>
+        <button onClick={undoFolderDelete} style={{
+          background: "none", border: "none", color: "var(--sage-pale)", fontWeight: 700,
+          fontSize: 14, fontFamily: "inherit", cursor: "pointer", flex: "none",
+        }}>Rückgängig</button>
+      </div>
+    )}
   </>);
 }

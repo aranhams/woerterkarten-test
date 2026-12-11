@@ -5,9 +5,11 @@ import { listLiveRepeatsFor } from "../../shared/repeat.js";
 import { dbGet, dbSet } from "./db";
 import { cachedGetAll, cachedQuery, cacheHas, cacheGet, cacheSet, cacheUpdate } from "./cache";
 
-export const loadGlobalFolders = () => cachedGetAll("global_folders");
+export const loadGlobalFolders = async () => (await cachedGetAll("global_folders")).filter((f) => !f.deletedAt);
+export const loadDeletedGlobalFolders = async () => (await cachedGetAll("global_folders")).filter((f) => f.deletedAt);
 export const loadUserWords = (uid) => cachedGetAll(`users/${uid}/words`);
-export const loadUserFolders = (uid) => cachedGetAll(`users/${uid}/folders`);
+export const loadUserFolders = async (uid) => (await cachedGetAll(`users/${uid}/folders`)).filter((f) => !f.deletedAt);
+export const loadDeletedUserFolders = async (uid) => (await cachedGetAll(`users/${uid}/folders`)).filter((f) => f.deletedAt);
 const classCreatedMs = (c) => {
   const v = c.createdAt;
   if (!v) return 0;
@@ -109,8 +111,8 @@ export async function markPersonalSearchFieldsReady(uid) {
 
 export const loadMyClasses = (uid) =>
   cachedQuery(`my_classes:${uid}`, () => query(collection(db, "classes"), where("memberUids", "array-contains", uid)));
-export const loadClassFolders = (uid) =>
-  cachedQuery(`class_folders:${uid}`, () => query(collection(db, "global_folders"), where("memberUids", "array-contains", uid)));
+export const loadClassFolders = async (uid) =>
+  (await cachedQuery(`class_folders:${uid}`, () => query(collection(db, "global_folders"), where("memberUids", "array-contains", uid)))).filter((f) => !f.deletedAt);
 
 export async function loadVisibleFolders(session) {
   return session.isTeacher ? await loadGlobalFolders() : await loadClassFolders(session.uid);
